@@ -1,13 +1,14 @@
 {
   "name": "signalk-gps-heading",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Compute true heading and midpoint position from two GPS antennas",
   "main": "index.js",
   "files": [
     "index.js"
   ],
   "scripts": {
-    "test": "node -e \"require('./index.js')\""
+    "test": "node --test",
+    "coverage": "node --experimental-test-coverage --test-coverage-include=index.js --test-coverage-lines=85 --test"
   },
   "keywords": [
     "signalk",
@@ -29,6 +30,6 @@
   },
   "homepage": "https://github.com/hackmare/signalk-gps-heading#readme",
   "engines": {
-    "node": ">=12"
+    "node": ">=22.12"
   }
 }

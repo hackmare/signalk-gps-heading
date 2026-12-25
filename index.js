@@ -5,6 +5,34 @@ module.exports = function(app) {
   let lastStbd = null;
   let filtered = null;
   let seenSources = new Set();
+  let timer = null;
+  let valid = false;
+  const RAD = Math.PI / 180;
+  const EARTH_RADIUS = 6371008.8;
+  const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+  const validPosition = p => p && Number.isFinite(p.latitude) &&
+    Number.isFinite(p.longitude) && Math.abs(p.latitude) <= 90 &&
+    Math.abs(p.longitude) <= 180;
+  const wrap = angle => ((angle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+
+  function invalidate(message) {
+    filtered = null;
+    if (valid) {
+      valid = false;
+      app.handleMessage(SOURCE_LABEL, { updates: [{ values: [
+        { path: 'navigation.position', value: null },
+        { path: 'navigation.headingTrue', value: null }
+      ] }] });
+    }
+    app.setPluginError(message);
+  }
+
+  function fix(delta, now) {
+    const timestamp = delta.timestamp == null ? now : Date.parse(delta.timestamp);
+    if (!validPosition(delta.value) || !Number.isFinite(timestamp) || timestamp > now + 1000)
+      return null;
+    return { position: delta.value, timestamp, received: now };
+  }
 
   plugin.id = 'signalk-gps-heading';
   plugin.name = 'GPS-derived heading';
@@ -80,18 +108,28 @@ module.exports = function(app) {
         type: 'number',
         title: 'EWMA filter alpha (0-1)',
         description: 'Smoothing factor for heading. Lower = smoother but laggier; higher = more responsive but noisier. 0.15 ≈ 7 sec time constant at 1 Hz.',
-        default: 0.15
+        default: 0.15,
+        minimum: 0, maximum: 1
+      },
+      maxFixAgeSeconds: {
+        type: 'number', title: 'Maximum fix age (seconds)', default: 5, minimum: 0.1
+      },
+      maxFixSkewSeconds: {
+        type: 'number', title: 'Maximum time difference between fixes (seconds)', default: 1, minimum: 0
+      },
+      baselineToleranceM: {
+        type: 'number', title: 'Maximum antenna separation error (metres)', default: 2, minimum: 0
       }
     }
   };
 
   function toMeters(m) {
-    if (!m || typeof m.value !== 'number') return 0;
+    if (!m || !Number.isFinite(m.value) || m.value < 0) return NaN;
     switch (m.unit) {
       case 'in': return m.value * 0.0254;
       case 'ft': return m.value * 0.3048;
       case 'm':  return m.value;
-      default:   return m.value;
+      default:   return NaN;
     }
   }
 
@@ -107,6 +145,26 @@ module.exports = function(app) {
   }
 
   plugin.start = function(options) {
+    plugin.stop();
+    options = Object.assign({ filterAlpha: 0.15, trimDegrees: 0,
+      maxFixAgeSeconds: 5, maxFixSkewSeconds: 1, baselineToleranceM: 2 }, options);
+    const lengths = ['portDistanceFromBow','stbdDistanceFromBow','portDistanceAthwart','stbdDistanceAthwart'].map(k => toMeters(options[k]));
+    if (!options.portSource || !options.stbdSource || options.portSource === options.stbdSource ||
+        options.portSource === SOURCE_LABEL || options.stbdSource === SOURCE_LABEL ||
+        lengths.some(n => !Number.isFinite(n)) ||
+        Math.hypot(lengths[0] - lengths[1], lengths[2] + lengths[3]) <= 0 ||
+        !Number.isFinite(options.trimDegrees) ||
+        !Number.isFinite(options.filterAlpha) || options.filterAlpha < 0 || options.filterAlpha > 1 ||
+        !Number.isFinite(options.maxFixAgeSeconds) || options.maxFixAgeSeconds <= 0 ||
+        !Number.isFinite(options.maxFixSkewSeconds) || options.maxFixSkewSeconds < 0 ||
+        !Number.isFinite(options.baselineToleranceM) || options.baselineToleranceM < 0) {
+      app.setPluginError('Invalid GPS source, antenna geometry or quality settings');
+      return;
+    }
+    if (typeof app.setDefaultMetadata === 'function') {
+      for (const path of ['navigation.position','navigation.headingTrue'])
+        app.setDefaultMetadata(path, { timeout: options.maxFixAgeSeconds });
+    }
     app.debug(`Starting. portSource="${options.portSource}", stbdSource="${options.stbdSource}"`);
     seenSources = new Set();
     lastPort = lastStbd = filtered = null;
@@ -125,22 +183,43 @@ module.exports = function(app) {
 
       // Only recompute when a real GPS source delivered new data
       let updated = false;
-      if (src === options.portSource) { lastPort = normalizedDelta.value; updated = true; }
-      else if (src === options.stbdSource) { lastStbd = normalizedDelta.value; updated = true; }
-
-      if (updated && lastPort && lastStbd) computeAndSend(options);
-      else updateStatus(options);
+      const now = Date.now();
+      if (src === options.portSource) {
+        lastPort = fix(normalizedDelta, now);
+        updated = true;
+      } else if (src === options.stbdSource) {
+        lastStbd = fix(normalizedDelta, now);
+        updated = true;
+      }
+      if (updated) {
+        if (lastPort && lastStbd) computeAndSend(options, now);
+        else invalidate('Waiting for valid fixes from both antennas');
+      }
     });
     unsubscribes.push(unsub);
+    timer = setInterval(() => {
+      if (valid && !fresh(options, Date.now())) invalidate('GPS fix expired');
+    }, Math.min(1000, options.maxFixAgeSeconds * 1000));
+    timer.unref?.();
     updateStatus(options);
   };
 
-  function computeAndSend(options) {
-    const toRad = d => d * Math.PI / 180;
+  function fresh(options, now) {
+    return [lastPort,lastStbd].every(p => p &&
+      now - p.timestamp <= options.maxFixAgeSeconds * 1000 &&
+      now - p.received <= options.maxFixAgeSeconds * 1000);
+  }
+
+  function computeAndSend(options, now) {
+    if (!fresh(options, now)) return invalidate('GPS fix expired');
+    if (Math.abs(lastPort.timestamp - lastStbd.timestamp) > options.maxFixSkewSeconds * 1000)
+      return invalidate('GPS fixes are not time aligned');
+    const port = lastPort.position, stbd = lastStbd.position;
+    const toRad = d => d * RAD;
 
     // Earth-frame bearing from port antenna to starboard antenna (CW from north)
-    const φ1 = toRad(lastPort.latitude), φ2 = toRad(lastStbd.latitude);
-    const Δλ = toRad(lastStbd.longitude - lastPort.longitude);
+    const φ1 = toRad(port.latitude), φ2 = toRad(stbd.latitude);
+    const Δλ = toRad(stbd.longitude - port.longitude);
     const y = Math.sin(Δλ) * Math.cos(φ2);
     const x = Math.cos(φ1)*Math.sin(φ2) - Math.sin(φ1)*Math.cos(φ2)*Math.cos(Δλ);
     const bearing = Math.atan2(y, x);
@@ -155,6 +234,11 @@ module.exports = function(app) {
     const vFwd = portFwd - stbdFwd;
     const vStb = portAth + stbdAth;
     const thetaV = Math.atan2(vStb, vFwd);
+    const hav = Math.sin((φ2 - φ1) / 2) ** 2 +
+      Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ / 2) ** 2;
+    const measured = 2 * EARTH_RADIUS * Math.asin(Math.sqrt(clamp(hav, 0, 1)));
+    if (measured < 0.01 || Math.abs(measured - Math.hypot(vFwd, vStb)) > options.baselineToleranceM)
+      return invalidate('GPS antenna separation inconsistent with configured baseline');
 
     // Vessel heading
     let heading = bearing - thetaV + toRad(options.trimDegrees);
@@ -170,15 +254,19 @@ module.exports = function(app) {
       filtered = ((Math.atan2(sn, cn) % (2*Math.PI)) + 2*Math.PI) % (2*Math.PI);
     }
 
-    // Midpoint position. Simple arithmetic mean is accurate at 16 ft scale;
-    // ECEF conversion is overkill below ~1 km.
+    // Spherical midpoint avoids the antimeridian discontinuity.
+    const λ1 = toRad(port.longitude);
+    const bx = Math.cos(φ2) * Math.cos(Δλ);
+    const by = Math.cos(φ2) * Math.sin(Δλ);
     const midPos = {
-      latitude:  (lastPort.latitude  + lastStbd.latitude)  / 2,
-      longitude: (lastPort.longitude + lastStbd.longitude) / 2
+      latitude: Math.atan2(Math.sin(φ1) + Math.sin(φ2),
+        Math.hypot(Math.cos(φ1) + bx, by)) / RAD,
+      longitude: (wrap(λ1 + Math.atan2(by, Math.cos(φ1) + bx) + Math.PI) - Math.PI) / RAD
     };
-    if (lastPort.altitude !== undefined && lastStbd.altitude !== undefined) {
-      midPos.altitude = (lastPort.altitude + lastStbd.altitude) / 2;
+    if (Number.isFinite(port.altitude) && Number.isFinite(stbd.altitude)) {
+      midPos.altitude = (port.altitude + stbd.altitude) / 2;
     }
+    valid = true;
 
     // Single delta carrying both values, published under the SOURCE_LABEL source
     app.handleMessage(SOURCE_LABEL, {
@@ -193,6 +281,9 @@ module.exports = function(app) {
   }
 
   plugin.stop = function() {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+    if (valid) invalidate('GPS heading stopped');
     unsubscribes.forEach(f => f());
     unsubscribes = [];
     lastPort = lastStbd = filtered = null;
