@@ -43,3 +43,19 @@ Find the correct `$source` string for each GPS by expanding `navigation.position
 ## License
 
 MIT
+
+## Fix quality and data freshness
+
+Version 0.3.0 checks both GPS inputs before publishing. The default maximum
+fix age is 5 seconds, maximum timestamp difference is 1 second, and permitted
+antenna separation error is 2 metres. Adjust these settings to match the
+receiver update rate and measured antenna geometry. A missing timestamp uses
+the local receipt time. Invalid, expired or inconsistent fixes withdraw the
+derived position and heading and report a plugin error. Fresh valid fixes
+resume publication automatically. The midpoint calculation handles longitude
+wraparound at the International Date Line.
+
+Ordinary independent GPS receivers can have position errors comparable with
+the antenna separation. A valid baseline check alone cannot establish heading
+accuracy. Compare the output with an independently calibrated heading source
+under the vessel's actual operating conditions.
